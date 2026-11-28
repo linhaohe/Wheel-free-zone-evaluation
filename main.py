@@ -11,6 +11,7 @@ from ultralytics import YOLO
 VIDEO_DIR = Path("video/Goessmann")   # every video in here is processed
 CSV_DIR = Path("csv/Goessmann")       # one CSV per video is written here (created if missing)
 MODEL_PATH = Path("model/yolo26s.pt") 
+CALIBRATION_PATH = Path("calibration/fisheye_calib.npz")  # camera calibration file
 VIDEO_EXTS = {".mp4", ".avi", ".mov", ".mkv", ".m4v"}
 WINDOW = "ROI YOLO"
 
@@ -22,14 +23,13 @@ SKIP_EXISTING = False    # True = skip videos that already have a CSV
 TIMESPAN_S = 30    # time period (video seconds) for the "unique IDs in last N s" count
 
 #Camera parameters for pixel to ground conversion
-CAM_HEIGHT = 3.66   # meters
-pitch_deg = 20.0  # camera pitch angle in degrees (positive = looking down)
+CAM_HEIGHT = 3.6322   # meters
+PITCH_ANGLE = 30  # camera pitch angle in degrees (positive = looking down)
 
 
 # --- Speed settings ---
 IMGSZ = 960        # inference size; lower (e.g. 480 or 320) = faster, less accurate
 FRAME_SKIP = 0     # frames to skip between processed ones (1 = every 2nd frame)
-fps = 15
 USE_GPU = torch.cuda.is_available()
 DEVICE = 0 if USE_GPU else "cpu"
 
@@ -111,7 +111,7 @@ def pixel_to_ground(u, v, K, D, cam_height, pitch_deg, yaw_deg=0.0, fisheye=True
     d_cam = np.array([x, y, 1.0])
     d_cam /= np.linalg.norm(d_cam)
 
-    th = np.radians(pitch_deg)
+    th = np.radians(PITCH_ANGLE)
     R_pitch = np.array([
         [1,  0,           0          ],
         [0, -np.cos(th), -np.sin(th)],
@@ -143,10 +143,10 @@ def track_video(model, cap, roi, rows):
     bicycle_ids = set()      # unique BICYCLE IDs that have entered the ROI
 
     fps = cap.get(cv2.CAP_PROP_FPS) or 30
-    K, D = load_calib("./calibration/fisheye_calib.npz")
+    K, D = load_calib(CALIBRATION_PATH)
 
     # ROI corners -> ground plane; fail clearly if any can't be projected
-    world = [pixel_to_ground(x, y, K, D, CAM_HEIGHT, pitch_deg) for x, y in roi]
+    world = [pixel_to_ground(x, y, K, D, CAM_HEIGHT, PITCH_ANGLE) for x, y in roi]
     bad = [tuple(int(c) for c in pt) for pt, w in zip(roi, world) if w is None]
     if bad:
         raise ValueError(
@@ -159,7 +159,7 @@ def track_video(model, cap, roi, rows):
         raise ValueError("ROI ground area is zero; check the ROI points.")
 
     frames_read = 0
-    last_seen = {}        # id -> {"hist": deque[(t, xz)], "speed": m/s, "t": last time seen}
+    last_seen = {}        # id -> {"entry_time": time, "last_seen": time, "previous_coordinates": xz, "accumulative_distance": m }
     next_record_time = TIMESPAN_S
 
     while cap.isOpened():
@@ -213,26 +213,20 @@ def track_video(model, cap, roi, rows):
 
                     world_coordinates = pixel_to_ground(
                         reference_point[0], reference_point[1],
-                        K, D, CAM_HEIGHT, pitch_deg,
+                        K, D, CAM_HEIGHT, PITCH_ANGLE,
                     )
-
-                    tr = last_seen.setdefault(
-                        track_id, {"hist": deque(), "speed": 0.0, "t": video_time}
-                    )
-                    tr["t"] = video_time
-                    if world_coordinates is not None:
-                        tr["hist"].append((video_time, world_coordinates[[0, 2]]))  # ground x, z
-                    while tr["hist"] and video_time - tr["hist"][0][0] > HIST_S:
-                        tr["hist"].popleft()
-
-                    if len(tr["hist"]) >= 2:
-                        t0, p0 = tr["hist"][0]
-                        t1, p1 = tr["hist"][-1]
-                        if t1 - t0 >= 0.3:                       # need enough baseline
-                            inst = float(np.linalg.norm(p1 - p0)) / (t1 - t0)
-                            tr["speed"] = 0.7 * tr["speed"] + 0.3 * inst   # smoothed, m/s
-
-                    label = f"{class_name} {confidence:.0%} {tr['speed']:.1f} m/s"
+                    
+                    if last_seen.get(track_id) is None:
+                        last_seen[track_id] = {"entry_time": video_time, "last_seen": video_time, "previous_coordinates": world_coordinates, "accumulative_distance": 0.0}
+                    else:
+                        last_seen[track_id]["last_seen"] = video_time
+                        distance = np.linalg.norm(world_coordinates[[0, 2]] - last_seen[track_id]["previous_coordinates"][[0, 2]])
+                        last_seen[track_id]["accumulative_distance"] += distance
+                        last_seen[track_id]["previous_coordinates"] = world_coordinates
+                        
+                    dt = last_seen[track_id]["last_seen"] - last_seen[track_id]["entry_time"]
+                    speed = f"{last_seen[track_id]['accumulative_distance'] / dt:.1f}" if dt > 0 else "N/A"
+                    label = f"{class_name} {confidence:.0%} {speed} m/s"
 
                 cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), color, 2)
                 cv2.putText(
@@ -242,35 +236,40 @@ def track_video(model, cap, roi, rows):
 
         # Forget IDs not seen for 5 s
         cutoff = video_time - 5
-        for tid in [t for t, tr in last_seen.items() if tr["t"] < cutoff]:
+        for tid in [t for t, tr in last_seen.items() if tr["last_seen"] < cutoff]:
+            print(f"  Forgetting ID {tid} (last seen at {last_seen[tid]['last_seen']:.1f}s) Accumulative distance: {last_seen[tid]['accumulative_distance']:.2f} m")
             del last_seen[tid]
 
-        speeds = [tr["speed"] for tid, tr in last_seen.items() if tid in current_in_roi]
+        speeds = [tr["accumulative_distance"] / (tr["last_seen"] - tr["entry_time"]) if tr["last_seen"] - tr["entry_time"] > 0 else 0 for tid, tr in last_seen.items() if tid in current_in_roi]
         average_speed = float(np.mean(speeds)) if speeds else 0.0
-        max_speed = float(np.max(speeds)) if speeds else 0.0
+        # max_speed = float(np.max(speeds)) if speeds else 0.0
         density = len(current_in_roi) / area
 
         # Record one CSV row every TIMESPAN_S seconds of video
-        if video_time >= next_record_time:
-            rows.append({"video_time": round(video_time, 1), "Density": round(density, 4)})
-            next_record_time += TIMESPAN_S
+        # if video_time >= next_record_time:
+        #     rows.append({"video_time": round(video_time, 1), "Density": round(density, 4)})
+        #     next_record_time += TIMESPAN_S
 
         cv2.putText(
-            frame, f"In ROI now: {len(current_in_roi)} | Unique total: {len(ids_seen_in_roi)}",
+            frame, f"Estimated Area {area:.2f} m²",
             (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2,
         )
         cv2.putText(
+            frame, f"In ROI now: {len(current_in_roi)} | Unique total: {len(ids_seen_in_roi)}",
+            (10, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2,
+        )
+        cv2.putText(
             frame, f"Density in person/m²: {density:.2f}",
-            (10, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2,
+            (10, 85), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2,
         )
         cv2.putText(
             frame, f"Average Speed: {average_speed:.1f} m/s",
-            (10, 85), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2,
-        )
-        cv2.putText(
-            frame, f"Max Speed: {max_speed:.1f} m/s",
             (10, 115), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2,
         )
+        # cv2.putText(
+        #     frame, f"Max Speed: {max_speed:.1f} m/s",
+        #     (10, 115), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2,
+        # )
         cv2.imshow(WINDOW, frame)
         key = cv2.waitKey(1) & 0xFF
         if key == ord("q"):

@@ -1,6 +1,6 @@
 import cv2, os
 
-cap = cv2.VideoCapture("./calibration/test.mp4")
+cap = cv2.VideoCapture("./calibration/video.mp4")
 os.makedirs("./calibration/frame", exist_ok=True)
 count = 0
 

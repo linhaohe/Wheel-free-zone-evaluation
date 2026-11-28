@@ -6,3 +6,4 @@ calibration/
 # Or ignore only certain file types
 *.mp4
 *.pt
+**/.DS_Store
